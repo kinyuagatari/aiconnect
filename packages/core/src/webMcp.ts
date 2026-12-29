@@ -5,11 +5,14 @@
 // gets no registration, no error and no request for the tools.
 
 import { inlineData } from './chatContent.ts';
+import { eitherSignal } from './eitherSignal.ts';
 import { isToolError } from './toolError.ts';
 import type { ToolDefinition, ToolResultPart, ToolSource } from './types.ts';
 
 interface ToolRegistry {
   registerTool(tool: object, options: { signal: AbortSignal }): Promise<void> | void;
+  // Only in the first versions of the API, whose `registerTool` knew no signal.
+  unregisterTool?(name: string): void;
 }
 
 interface Browser {
@@ -27,11 +30,15 @@ const OUTPUT_SCHEMA = {
   required: ['content'],
 };
 
-function currentShape({ title, description, inputSchema, annotations }: ToolDefinition): object {
+// The browser refuses a tool with an empty description, which McpToolSource gives a tool whose server wrote none.
+const descriptionOf = ({ description, title, name }: ToolDefinition): string => description || title || name;
+
+function currentShape(tool: ToolDefinition): object {
+  const { title, inputSchema, annotations } = tool;
   return {
     naturalLanguageProperties: {
       ...(title ? { title } : {}),
-      description,
+      description: descriptionOf(tool),
       inputSchema,
       outputSchema: OUTPUT_SCHEMA,
       ...(annotations?.readOnlyHint === true ? { annotations: { effectHint: 'none' } } : {}),
@@ -39,10 +46,11 @@ function currentShape({ title, description, inputSchema, annotations }: ToolDefi
   };
 }
 
-function olderShape({ title, description, inputSchema, annotations }: ToolDefinition): object {
+function olderShape(tool: ToolDefinition): object {
+  const { title, inputSchema, annotations } = tool;
   return {
     ...(title ? { title } : {}),
-    description,
+    description: descriptionOf(tool),
     inputSchema,
     ...(annotations?.readOnlyHint === true ? { annotations: { readOnlyHint: true } } : {}),
   };
@@ -61,6 +69,22 @@ function webMcpOf({ window, document, navigator }: typeof globalThis): Browser |
   }
   const older = registryOf(document, 'modelContext') ?? registryOf(navigator, 'modelContext');
   return older && { registry: older, describe: olderShape };
+}
+
+// Takes the tool away by its name when the registration ends, in a browser that would keep it past the signal.
+function unregisterByName(registry: ToolRegistry, name: string, signal: AbortSignal): void {
+  const unregister = () => {
+    try {
+      registry.unregisterTool?.(name);
+    } catch {
+      // A browser that knows both ways already took the tool away with the signal, and refuses a name it lost.
+    }
+  };
+  if (signal.aborted) {
+    unregister();
+  } else {
+    signal.addEventListener('abort', unregister, { once: true });
+  }
 }
 
 function contentBlock(part: ToolResultPart): object {
@@ -84,7 +108,8 @@ function mcpResult(result: string | ToolResultPart[]): object {
 // Registers each tool of the source with the browser's agent, and returns the function that unregisters them, which
 // may be called before the source has listed its tools. A tool the browser refuses, as one whose name another script
 // of the page took, is reported in the console and leaves the others registered. A call that throws rejects, and the
-// browser tells its agent that the tool failed.
+// browser tells its agent that the tool failed. Unregistering also stops the calls still running, which the browser
+// leaves running on its own.
 export function registerWebMcpTools(source: ToolSource): () => void {
   const browser = webMcpOf(globalThis);
   if (!browser) {
@@ -94,11 +119,15 @@ export function registerWebMcpTools(source: ToolSource): () => void {
   const registration = new AbortController();
 
   const register = async (tool: ToolDefinition) => {
+    // Without `images`, McpToolSource answers with a description of each image in place of the image.
     const execute: Execute = async (input, options) => (
-      mcpResult(await source.callTool(tool.name, input, options?.signal ? { signal: options.signal } : undefined))
+      mcpResult(await source.callTool(tool.name, input, {
+        images: true, signal: eitherSignal(options?.signal, registration.signal),
+      }))
     );
     try {
       await registry.registerTool({ name: tool.name, ...describe(tool), execute }, { signal: registration.signal });
+      unregisterByName(registry, tool.name, registration.signal);
     } catch (error) {
       if (!registration.signal.aborted) {
         console.warn(`AI Connect: the browser did not register the tool ${tool.name} through WebMCP.`, error);

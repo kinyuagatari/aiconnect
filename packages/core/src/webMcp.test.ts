@@ -149,7 +149,7 @@ test('a call runs the source\'s tool with its arguments and signal, and answers 
       { type: 'resource_link', name: 'image', uri: 'https://shop.example/cover.png' },
     ],
   });
-  assert.deepEqual(signals, [signal, undefined]);
+  assert.deepEqual(signals.map((received) => received?.aborted), [false, false]);
 });
 
 test('a call that throws rejects, and a tool error the source answers is marked as one', async () => {
@@ -203,4 +203,89 @@ test('a refused tool leaves the others registered, and tools that cannot be list
   registerWebMcpTools({ ...bookshop(), listTools: async () => { throw new Error('offline'); } });
   await setImmediate();
   assert.match(String(warn.mock.calls[1]!.arguments[0]), /could not be listed/);
+});
+
+test('a call asks the source for the images of its result', async () => {
+  const toolManager = fakeRegistry();
+  browserWith({ window: { toolManager } });
+  registerWebMcpTools(bookshop(async (_name, _args, options) => (
+    options?.images ? [{ type: 'image', url: 'data:image/png;base64,AAAA' }] : 'An image, not included'
+  )));
+  await setImmediate();
+  assert.deepEqual(await toolManager.tools.get('search')!.execute({}),
+    { content: [{ type: 'image', data: 'AAAA', mimeType: 'image/png' }] });
+});
+
+test('a tool with no description registers with its title, or its name, in place of it', async () => {
+  const titled: ToolDefinition = { ...SEARCH, description: '' };
+  const named: ToolDefinition = { ...ORDER, description: '' };
+  const source = { ...bookshop(), listTools: async () => [titled, named] };
+  const toolManager = fakeRegistry();
+  browserWith({ window: { toolManager } });
+  registerWebMcpTools(source);
+  const modelContext = fakeRegistry();
+  browserWith({ document: { modelContext } });
+  registerWebMcpTools(source);
+  await setImmediate();
+  const current = (name: string) => (
+    described(toolManager.tools.get(name)) as { naturalLanguageProperties?: { description: string } }
+  ).naturalLanguageProperties?.description;
+  const older = (name: string) => (described(modelContext.tools.get(name)) as { description?: string }).description;
+  assert.deepEqual([current('search'), current('order')], ['Search the books', 'order']);
+  assert.deepEqual([older('search'), older('order')], ['Search the books', 'order']);
+});
+
+test('a browser that knows no signal unregisters each tool by its name, once', async () => {
+  const tools = new Set(['other']);
+  const removed: string[] = [];
+  const modelContext = {
+    registerTool: (tool: RegisteredTool) => void tools.add(tool.name),
+    unregisterTool: (name: string) => {
+      removed.push(name);
+      tools.delete(name);
+    },
+  };
+  browserWith({ navigator: { modelContext } });
+  const unregister = registerWebMcpTools(bookshop());
+  await setImmediate();
+  assert.deepEqual([...tools], ['other', 'search', 'order']);
+  unregister();
+  unregister();
+  assert.deepEqual([...tools], ['other']);
+  assert.deepEqual(removed, ['search', 'order']);
+});
+
+test('a browser that knows both ways, and refuses a name it lost, unregisters with no error', async () => {
+  const registry = fakeRegistry();
+  const unregisterTool = (name: string) => {
+    if (!registry.tools.delete(name)) {
+      throw new DOMException(`${name} is not registered`, 'InvalidStateError');
+    }
+  };
+  browserWith({ navigator: { modelContext: { ...registry, unregisterTool } } });
+  const unregister = registerWebMcpTools(bookshop());
+  await setImmediate();
+  assert.equal(registry.tools.size, 2);
+  unregister();
+  assert.equal(registry.tools.size, 0);
+});
+
+test('the signal of a call aborts when the agent cancels it, and when the tools are unregistered', async () => {
+  const toolManager = fakeRegistry();
+  browserWith({ window: { toolManager } });
+  const signals = new Map<string, AbortSignal | undefined>();
+  const unregister = registerWebMcpTools(bookshop(async (name, _args, options) => {
+    signals.set(name, options?.signal);
+    return 'Done';
+  }));
+  await setImmediate();
+  const agent = new AbortController();
+  await toolManager.tools.get('search')!.execute({}, { signal: agent.signal });
+  await toolManager.tools.get('order')!.execute({});
+  const stopped = () => ['search', 'order'].map((name) => signals.get(name)?.aborted);
+  assert.deepEqual(stopped(), [false, false]);
+  agent.abort();
+  assert.deepEqual(stopped(), [true, false]);
+  unregister();
+  assert.deepEqual(stopped(), [true, true]);
 });
